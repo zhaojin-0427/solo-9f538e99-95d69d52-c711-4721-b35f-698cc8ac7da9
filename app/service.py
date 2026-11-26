@@ -1,9 +1,26 @@
-"""In-memory session store and guidance state transitions."""
+"""In-memory session store and guidance state transitions.
+
+Memory model
+------------
+A session no longer retains the submitted request or the whole planned graph.
+Its passage data lives in :class:`SegmentRegistry`, a single ``uid -> Edge``
+map containing exactly the directed segments that are still needed:
+
+* the remaining route (``edge_uids``), and
+* the contingencies that can still be triggered.
+
+Reference counts record how many of those structures use each uid, so
+confirming one ordinary segment releases at most that segment's route use in
+O(1) time -- cleanup never scans the total length of all contingencies.  A
+walked segment stays stored while a live contingency fallback still uses it,
+which lets a detour route pass back over an already walked directed segment.
+"""
 
 from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +44,27 @@ from .planner import (
     shortest_path,
 )
 
+__all__ = [
+    "SESSIONS",
+    "STORE_LOCK",
+    "ActiveContingency",
+    "GuidanceSession",
+    "SegmentRegistry",
+    "SessionError",
+    "confirm_completion",
+    "create_guidance",
+    "read_guidance",
+    "report_outage",
+    # Re-exported planner types/helpers for the original module surface.
+    "Edge",
+    "Graph",
+    "PlannedRoute",
+    "NoGuaranteedRoute",
+    "build_graph",
+    "plan_guaranteed_route",
+    "shortest_path",
+]
+
 
 class SessionError(Exception):
     """An invalid session action or missing session."""
@@ -46,16 +84,116 @@ class SessionError(Exception):
         self.extra = extra or {}
 
 
+class SegmentRegistry:
+    """The only directed passage segments retained by a session.
+
+    ``by_uid`` stores each directed segment exactly once.  ``refcounts`` counts
+    live uses (one per remaining-route occurrence and one per live contingency
+    fallback occurrence) so a segment is physically dropped as soon as no
+    live structure needs it.
+    """
+
+    def __init__(self) -> None:
+        self.by_uid: dict[str, Edge] = {}
+        self.refcounts: dict[str, int] = {}
+
+    def retain(self, edge: Edge) -> None:
+        """Record one more use of ``edge`` and make sure it is stored."""
+
+        self.by_uid[edge.uid] = edge
+        self.refcounts[edge.uid] = self.refcounts.get(edge.uid, 0) + 1
+
+    def release(self, uid: str) -> int:
+        """Drop one use of ``uid``; remove the segment at the last use.
+
+        Returns the remaining reference count (0 when the segment was removed).
+        """
+
+        remaining = self.refcounts.get(uid, 0) - 1
+        if remaining <= 0:
+            self.refcounts.pop(uid, None)
+            self.by_uid.pop(uid, None)
+            return 0
+        self.refcounts[uid] = remaining
+        return remaining
+
+    def replace_with(self, edges: Iterable[Edge]) -> None:
+        """Forget every segment and retain exactly ``edges`` (new route only)."""
+
+        self.by_uid.clear()
+        self.refcounts.clear()
+        for edge in edges:
+            self.retain(edge)
+
+    def clear(self) -> None:
+        self.by_uid.clear()
+        self.refcounts.clear()
+
+    @property
+    def edges(self) -> list[Edge]:
+        """Retained directed segments (inspection/compatibility view)."""
+
+        return list(self.by_uid.values())
+
+    @property
+    def outgoing(self) -> dict[str, list[Edge]]:
+        """Adjacency view rebuilt from retained segments (Graph compatibility).
+
+        Session transitions do not use this; it keeps white-box callers and
+        :func:`app.planner.shortest_path` working against the pruned store.
+        """
+
+        adjacency: dict[str, list[Edge]] = {}
+        for edge in self.by_uid.values():
+            adjacency.setdefault(edge.source, []).append(edge)
+            adjacency.setdefault(edge.target, [])
+        for node_edges in adjacency.values():
+            node_edges.sort(key=lambda edge: (edge.minutes, edge.uid))
+        return adjacency
+
+    def uids(self) -> set[str]:
+        return set(self.by_uid)
+
+    @property
+    def points(self) -> tuple[str, ...]:
+        """Points incident to a retained segment (Graph compatibility view)."""
+
+        point_ids: set[str] = set()
+        for edge in self.by_uid.values():
+            point_ids.add(edge.source)
+            point_ids.add(edge.target)
+        return tuple(sorted(point_ids))
+
+    def __contains__(self, uid: object) -> bool:
+        return uid in self.by_uid
+
+    def __len__(self) -> int:
+        return len(self.by_uid)
+
+
+@dataclass
+class ActiveContingency:
+    """A still-triggerable planned outage plan; only UIDs are retained."""
+
+    elevator_id: str
+    at_point: str
+    edge_uid: str
+    elapsed_before: int
+    remaining_at_boarding_minutes: int
+    fallback_minutes: int
+    fallback_uids: list[str]
+
+
 @dataclass
 class GuidanceSession:
     session_id: str
-    request: GuidanceRequest
-    graph: Graph
     destination: str
     budget_minutes: int
     current_point: str
     edge_uids: list[str]
-    plan: PlannedRoute
+    # Compatibility name: this is a pruned SegmentRegistry, not the full Graph.
+    graph: SegmentRegistry
+    contingencies: dict[str, ActiveContingency] = field(default_factory=dict)
     elapsed_minutes: int = 0
     completed_count: int = 0
     route_kind: str = "nominal"
@@ -63,6 +201,19 @@ class GuidanceSession:
     reported_outage_elevator_id: str | None = None
     status: str = "in_progress"
     history: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def segments(self) -> dict[str, Edge]:
+        """uid -> retained directed segment (canonical passage-data store)."""
+
+        return self.graph.by_uid
+
+    def release_all_segment_data(self) -> None:
+        """Drop every passage segment and every plan; history is left intact."""
+
+        self.edge_uids.clear()
+        self.contingencies.clear()
+        self.graph.clear()
 
 
 SESSIONS: dict[str, GuidanceSession] = {}
@@ -268,16 +419,35 @@ def create_guidance(request: GuidanceRequest) -> PlanResponse:
             reason_code=error.reason_code,
         )
 
+    # The session retains only the remaining route plus every still-triggerable
+    # contingency fallback, deduplicated by directed edge uid.
+    registry = SegmentRegistry()
+    for edge in planned.edges:
+        registry.retain(edge)
+
+    active_contingencies: dict[str, ActiveContingency] = {}
+    for contingency in planned.contingencies:
+        for edge in contingency.fallback_edges:
+            registry.retain(edge)
+        active_contingencies[contingency.edge_uid] = ActiveContingency(
+            elevator_id=contingency.elevator_id,
+            at_point=contingency.at_point,
+            edge_uid=contingency.edge_uid,
+            elapsed_before=contingency.elapsed_before,
+            remaining_at_boarding_minutes=contingency.remaining_at_boarding,
+            fallback_minutes=contingency.fallback_minutes,
+            fallback_uids=[edge.uid for edge in contingency.fallback_edges],
+        )
+
     session_id = uuid.uuid4().hex
     session = GuidanceSession(
         session_id=session_id,
-        request=request,
-        graph=graph,
         destination=request.destination_point,
         budget_minutes=request.available_minutes,
         current_point=request.start_point,
         edge_uids=[edge.uid for edge in planned.edges],
-        plan=planned,
+        graph=registry,
+        contingencies=active_contingencies,
         status="arrived" if request.start_point == request.destination_point else "in_progress",
         history=[
             {
@@ -292,6 +462,8 @@ def create_guidance(request: GuidanceRequest) -> PlanResponse:
     )
     if session.status == "arrived":
         session.history.append({"type": "arrived", "at_point": session.current_point})
+        # Already at the destination: no passage data needs to live in memory.
+        session.release_all_segment_data()
 
     with STORE_LOCK:
         SESSIONS[session_id] = session
@@ -368,6 +540,8 @@ def confirm_completion(
                 "当前没有可确认的下一路段，但尚未记录到达接驳点。",
             )
 
+        # All request validation happens before any state change so a rejected
+        # confirmation leaves the remaining route and every plan untouched.
         if payload.edge_uid and payload.edge_uid != edge.uid:
             raise SessionError(
                 409,
@@ -383,6 +557,15 @@ def confirm_completion(
                 extra={"current_segment_id": edge.segment_id},
             )
 
+        # If this is the first confirmed ride of an elevator, its boarding
+        # contingency can no longer be triggered and must be released.
+        completed_contingency: ActiveContingency | None = None
+        if (
+            edge.elevator_id is not None
+            and edge.elevator_id not in session.ridden_elevators
+        ):
+            completed_contingency = session.contingencies.get(edge.uid)
+
         session.elapsed_minutes += edge.minutes
         session.current_point = edge.target
         session.completed_count += 1
@@ -390,6 +573,17 @@ def confirm_completion(
             session.ridden_elevators.add(edge.elevator_id)
 
         session.edge_uids.pop(0)
+
+        # The remaining route no longer uses the completed directed segment.
+        # O(1): one reference-count drop; no scan over contingency lengths.
+        session.graph.release(edge.uid)
+
+        if completed_contingency is not None:
+            # Release the now-invalid plan's own uses of its fallback segments.
+            for fallback_uid in completed_contingency.fallback_uids:
+                session.graph.release(fallback_uid)
+            session.contingencies.pop(completed_contingency.edge_uid, None)
+
         event: dict[str, Any] = {
             "type": "segment_completed",
             "edge_uid": edge.uid,
@@ -417,6 +611,8 @@ def confirm_completion(
                         - session.elapsed_minutes,
                     }
                 )
+                # Arrival: release all segment passage data; history survives.
+                session.release_all_segment_data()
                 message = "已确认最后一段完成，到达出口接驳点。"
             else:
                 session.status = "failed"
@@ -452,6 +648,8 @@ def report_outage(
         if edge is None:
             raise SessionError(409, "NO_NEXT_SEGMENT", "当前没有准备搭乘的电梯路段。")
 
+        # Validation first: a rejected outage report preserves the original
+        # remaining route and every still-triggerable plan.
         if payload.edge_uid and payload.edge_uid != edge.uid:
             raise SessionError(
                 409,
@@ -503,44 +701,43 @@ def report_outage(
                 extra={"ridden_elevator_ids": sorted(session.ridden_elevators)},
             )
 
+        # Switch directly to the contingency verified at planning time.
+        contingency = session.contingencies.get(edge.uid)
         remaining = session.budget_minutes - session.elapsed_minutes
-        fallback_minutes, fallback_edges = shortest_path(
-            session.graph,
-            session.current_point,
-            session.destination,
-            excluded_elevator_id=elevator_id,
-        )
 
-        if fallback_minutes is None or fallback_minutes > remaining:
-            # This should be unreachable for a session created by the guaranteed planner.
-            session.status = "failed"
-            session.history.append(
-                {
-                    "type": "outage_without_guaranteed_fallback",
-                    "elevator_id": elevator_id,
-                    "at_point": session.current_point,
-                    "remaining_minutes": remaining,
-                    "fallback_minutes": fallback_minutes,
-                }
+        if contingency is None:
+            # Unreachable for a session created by the guaranteed planner.
+            raise SessionError(
+                409,
+                "OUTAGE_PLAN_UNAVAILABLE",
+                f"没有找到 {elevator_id} 号梯在当前梯口的规划绕行预案，原路线和预案已保留。",
+                extra={"current_edge_uid": edge.uid},
             )
+
+        if contingency.fallback_minutes > remaining:
+            # Also unreachable: the plan guaranteed this fallback fit exactly here.
+            # Reject without mutating so the original route and plans survive.
             raise SessionError(
                 409,
                 "NO_TIME_FOR_FALLBACK",
                 f"{elevator_id} 号梯停运后，从当前位置用剩余 {remaining} 分钟"
-                + (
-                    "找不到绕行路线。"
-                    if fallback_minutes is None
-                    else f"最短绕行仍需 {fallback_minutes} 分钟。"
-                ),
+                f"无法走完规划绕行（需 {contingency.fallback_minutes} 分钟）。",
                 extra={
                     "remaining_minutes": remaining,
-                    "fallback_minutes": fallback_minutes,
+                    "fallback_minutes": contingency.fallback_minutes,
                 },
             )
 
+        fallback_uids = list(contingency.fallback_uids)
+        fallback_edges = [session.graph.by_uid[uid] for uid in fallback_uids]
+
         session.reported_outage_elevator_id = elevator_id
         session.route_kind = f"fallback_without_elevator_{elevator_id}"
-        session.edge_uids = [item.uid for item in fallback_edges]
+        session.edge_uids = fallback_uids
+        # One outage consumes the at-most-one-outage guarantee, so no other
+        # contingency can trigger: keep only the detour's own directed segments.
+        session.graph.replace_with(fallback_edges)
+        session.contingencies.clear()
         session.history.append(
             {
                 "type": "elevator_outage_reported",
@@ -550,8 +747,8 @@ def report_outage(
                 "elevator_minutes_not_deducted": edge.minutes,
                 "elapsed_minutes": session.elapsed_minutes,
                 "remaining_minutes": remaining,
-                "fallback_minutes": fallback_minutes,
-                "fallback_edge_uids": [item.uid for item in fallback_edges],
+                "fallback_minutes": contingency.fallback_minutes,
+                "fallback_edge_uids": list(fallback_uids),
             }
         )
 
@@ -559,5 +756,5 @@ def report_outage(
             session,
             f"已记录 {elevator_id} 号梯停运。您留在 {session.current_point}，"
             f"乘梯 {edge.minutes} 分钟未扣除，剩余 {remaining} 分钟；"
-            f"已切换为避开 {elevator_id} 号梯全部路段、用时 {fallback_minutes} 分钟的绕行路线。",
+            f"已切换为避开 {elevator_id} 号梯全部路段、用时 {contingency.fallback_minutes} 分钟的绕行路线。",
         )
